@@ -546,41 +546,64 @@ namespace ProcessCoreOptimizer.WPF.Services
         public virtual bool? DetectDrift(int pid, ProcessProfile profile, OptimizationMode mode, string priority, bool allowRealtimePriority, Dictionary<int, uint> cpuSetMap)
         {
             if (pid <= 0 || profile == null) return null;
-            bool anyRead = false;
+            var priorityRead = DetectPriorityDrift(
+                pid,
+                profile,
+                priority,
+                allowRealtimePriority);
+            if (priorityRead.Drifted) return true;
 
-            if (profile.ApplyPriority && PriorityService.TryParse(priority, allowRealtimePriority, out ProcessPriorityClass wanted))
+            var coreRead = DetectCoreDrift(pid, profile, mode, cpuSetMap);
+            if (coreRead.Drifted) return true;
+
+            return priorityRead.Read || coreRead.Read ? false : null;
+        }
+
+        private (bool Read, bool Drifted) DetectPriorityDrift(
+            int pid,
+            ProcessProfile profile,
+            string priority,
+            bool allowRealtimePriority)
+        {
+            if (!profile.ApplyPriority
+                || !PriorityService.TryParse(priority, allowRealtimePriority, out ProcessPriorityClass wanted))
             {
-                var live = TryGetPriority(pid);
-                if (live.HasValue)
-                {
-                    anyRead = true;
-                    if (live.Value != wanted) return true;
-                }
+                return (false, false);
             }
 
-            if (profile.ApplyCoreOptimization && profile.AffinityMask != 0)
+            var live = TryGetPriority(pid);
+            if (!live.HasValue) return (false, false);
+            return (true, live.Value != wanted);
+        }
+
+        private (bool Read, bool Drifted) DetectCoreDrift(
+            int pid,
+            ProcessProfile profile,
+            OptimizationMode mode,
+            Dictionary<int, uint> cpuSetMap)
+        {
+            if (!profile.ApplyCoreOptimization || profile.AffinityMask == 0)
+                return (false, false);
+
+            if (mode == OptimizationMode.CpuSets)
             {
-                if (mode == OptimizationMode.CpuSets)
+                if (cpuSetMap.Count == 0
+                    || !TryReadCpuSetsState(pid, cpuSetMap, out long liveSets))
                 {
-                    if (cpuSetMap.Count > 0 && TryReadCpuSetsState(pid, cpuSetMap, out long liveSets))
-                    {
-                        anyRead = true;
-                        long expected = profile.AffinityMask & KnownProcessorMask(cpuSetMap);
-                        if (liveSets != expected) return true;
-                    }
+                    return (false, false);
                 }
-                else
-                {
-                    var masks = TryGetAffinityMasks(pid);
-                    if (masks.HasValue && masks.Value.Process != 0)
-                    {
-                        anyRead = true;
-                        if (masks.Value.Process != unchecked((ulong)profile.AffinityMask)) return true;
-                    }
-                }
+
+                long expected = profile.AffinityMask & KnownProcessorMask(cpuSetMap);
+                return (true, liveSets != expected);
             }
 
-            return anyRead ? false : null;
+            var masks = TryGetAffinityMasks(pid);
+            if (!masks.HasValue || masks.Value.Process == 0)
+                return (false, false);
+
+            return (
+                true,
+                masks.Value.Process != unchecked((ulong)profile.AffinityMask));
         }
 
         /// <summary>

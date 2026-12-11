@@ -27,7 +27,8 @@ The 88997 hotspot list belongs to FrameHub and is not used as evidence for Proce
 |---|---|---|---:|---:|---|---|
 | CodeHealth instructions | Complete | Added repository-local agent instructions | 5/6 | 6/6 | PASS | PR #22, merged |
 | OptimizationService | Complete | Centralized skip results and split baseline/core/priority/EcoQoS mutation stages | 5.51 | 5.90 | 309 passed, 3 skipped; Debug build PASS | PR #22, merged |
-| MainViewModel refresh | In progress | Split refresh cadence, background watcher, and full UI scan stages | 3.71 | 3.92 | 309 passed, 3 skipped; Debug build PASS | Pending |
+| MainViewModel refresh | Complete | Split refresh cadence, background watcher, and full UI scan stages | 3.71 | 3.92 | 309 passed, 3 skipped; Debug build PASS | PR #23, merged |
+| ProcessService drift | In progress | Split priority and core/CPU-Sets drift reads; unknown reads remain unknown | 5.62 | 6.33 | 309 passed, 3 skipped; Debug build PASS | Pending |
 
 ## Known priorities
 
