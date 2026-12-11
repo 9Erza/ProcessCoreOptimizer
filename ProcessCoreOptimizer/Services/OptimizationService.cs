@@ -26,6 +26,28 @@ namespace ProcessCoreOptimizer.WPF.Services
         private readonly Dictionary<ProcessInstanceKey, (DateTimeOffset ExpiresAt, string Reason)> _suspensions = new();
         private readonly Dictionary<ProcessInstanceKey, DateTimeOffset> _lastVerifiedAt = new();
         private readonly Dictionary<ProcessInstanceKey, int> _driftReapplies = new();
+        private sealed record MutationOutcome(
+            bool CoreApplied,
+            bool PriorityApplied,
+            bool EcoApplied,
+            bool RequiresAdmin,
+            int? Win32Error,
+            string CoreMessage,
+            string PriorityMessage,
+            string EcoMessage);
+        private sealed record MutationRequest(
+            ProcessInstanceKey Key,
+            string ProcessName,
+            ProcessProfile Profile,
+            OptimizationMode Mode,
+            string Priority,
+            bool AllowRealtimePriority,
+            ProcessMutationTarget Target);
+        private sealed record SkippedRequest(
+            ProcessInstanceKey Key,
+            string ProcessName,
+            ProcessProfile Profile,
+            bool AllowRealtimePriority);
 
         /// <summary>
         /// How often an already-applied instance is re-checked against the OS.
@@ -296,74 +318,29 @@ namespace ProcessCoreOptimizer.WPF.Services
         {
             if (ProcessService.IsProtectedProcessName(processName))
             {
-                return new OptimizationResult
-                {
-                    Success = false,
-                    ProcessId = key.ProcessId,
-                    ProcessName = processName,
-                    Mode = NormalizeOptimizationMode(profile.OptimizationMode),
-                    Priority = PriorityService.Normalize(profile.Priority, allowRealtimePriority),
-                    Message = "SKIPPED_PROTECTED",
-                    Status = OperationStatus.SkippedProtected,
-                    Retryable = false,
-                    RequestedCore = profile.ApplyCoreOptimization,
-                    RequestedPriority = profile.ApplyPriority,
-                    RequestedEcoQos = profile.EcoQos.HasValue
-                };
+                return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                    "SKIPPED_PROTECTED", OperationStatus.SkippedProtected);
             }
 
             if (automatic && IsAutomaticSystemLocation(key))
             {
-                return new OptimizationResult
-                {
-                    Success = false,
-                    ProcessId = key.ProcessId,
-                    ProcessName = processName,
-                    Mode = NormalizeOptimizationMode(profile.OptimizationMode),
-                    Priority = PriorityService.Normalize(profile.Priority, allowRealtimePriority),
-                    Message = "SKIPPED_SYSTEM_LOCATION",
-                    Status = OperationStatus.SkippedSystemLocation,
-                    Retryable = false,
-                    RequestedCore = profile.ApplyCoreOptimization,
-                    RequestedPriority = profile.ApplyPriority,
-                    RequestedEcoQos = profile.EcoQos.HasValue
-                };
+                return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                    "SKIPPED_SYSTEM_LOCATION", OperationStatus.SkippedSystemLocation);
             }
 
             if (IsSuspended(key, out string suspendReason))
             {
-                return new OptimizationResult
-                {
-                    Success = false,
-                    ProcessId = key.ProcessId,
-                    ProcessName = processName,
-                    Mode = NormalizeOptimizationMode(profile.OptimizationMode),
-                    Priority = PriorityService.Normalize(profile.Priority, allowRealtimePriority),
-                    Message = string.IsNullOrWhiteSpace(suspendReason) ? "SKIPPED_SUSPENDED" : $"SKIPPED_SUSPENDED: {suspendReason}",
-                    Status = OperationStatus.SkippedSuspended,
-                    Retryable = false,
-                    RequestedCore = profile.ApplyCoreOptimization,
-                    RequestedPriority = profile.ApplyPriority,
-                    RequestedEcoQos = profile.EcoQos.HasValue
-                };
+                string message = string.IsNullOrWhiteSpace(suspendReason)
+                    ? "SKIPPED_SUSPENDED"
+                    : $"SKIPPED_SUSPENDED: {suspendReason}";
+                return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                    message, OperationStatus.SkippedSuspended);
             }
 
             if (!ProcessIdentityValidator.MatchesLiveProcess(key, processName, profile))
             {
-                return new OptimizationResult
-                {
-                    Success = false,
-                    ProcessId = key.ProcessId,
-                    ProcessName = processName,
-                    Mode = NormalizeOptimizationMode(profile.OptimizationMode),
-                    Priority = PriorityService.Normalize(profile.Priority, allowRealtimePriority),
-                    Message = "SKIPPED_IDENTITY_MISMATCH",
-                    Status = OperationStatus.SkippedIdentityMismatch,
-                    Retryable = false,
-                    RequestedCore = profile.ApplyCoreOptimization,
-                    RequestedPriority = profile.ApplyPriority,
-                    RequestedEcoQos = profile.EcoQos.HasValue
-                };
+                return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                    "SKIPPED_IDENTITY_MISMATCH", OperationStatus.SkippedIdentityMismatch);
             }
 
             string priority = PriorityService.Normalize(profile.Priority, allowRealtimePriority);
@@ -380,102 +357,36 @@ namespace ProcessCoreOptimizer.WPF.Services
 
                 if (!force && !driftReapply && _appliedProfileSignatures.TryGetValue(key, out existingSignature) && existingSignature == signature)
                 {
-                    return new OptimizationResult
-                    {
-                        Success = false,
-                        ProcessId = key.ProcessId,
-                        ProcessName = processName,
-                        Mode = mode,
-                        Priority = priority,
-                        Message = "SKIPPED_ALREADY_APPLIED",
-                        Status = OperationStatus.SkippedAlreadyApplied,
-                        Retryable = false,
-                        RequestedCore = profile.ApplyCoreOptimization,
-                        RequestedPriority = profile.ApplyPriority,
-                        RequestedEcoQos = profile.EcoQos.HasValue
-                    };
+                    return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                        "SKIPPED_ALREADY_APPLIED", OperationStatus.SkippedAlreadyApplied);
                 }
             }
-
-            bool coreApplied = false;
-            bool priorityApplied = false;
-            bool ecoApplied = false;
-            string coreMessage = "SKIPPED_CORE";
-            string priorityMessage = "SKIPPED_PRIORITY";
-            string ecoMessage = "SKIPPED_NO_ECOQOS";
-            bool requiresAdmin = false;
-            int? win32Error = null;
 
             if (!ProcessMutationTarget.TryCreate(
                     key.ProcessId, key.StartTimeUtc,
                     ProfileService.NormalizeProcessName(processName), profile.ExecutablePath,
                     out ProcessMutationTarget target))
             {
-                return new OptimizationResult
-                {
-                    Success = false,
-                    ProcessId = key.ProcessId,
-                    ProcessName = processName,
-                    Mode = mode,
-                    Priority = priority,
-                    Message = "SKIPPED_IDENTITY_MISMATCH",
-                    Status = OperationStatus.SkippedIdentityMismatch,
-                    Retryable = false,
-                    RequestedCore = profile.ApplyCoreOptimization,
-                    RequestedPriority = profile.ApplyPriority
-                };
+                return CreateSkippedResult(new SkippedRequest(key, processName, profile, allowRealtimePriority),
+                    "SKIPPED_IDENTITY_MISMATCH", OperationStatus.SkippedIdentityMismatch);
             }
 
-            if (profile.ApplyCoreOptimization || profile.ApplyPriority || profile.EcoQos.HasValue)
-            {
-                // Baseline before the first real mutation; no-ops when one exists.
-                // EcoQoS-only profiles capture too: without a verified baseline a
-                // later restore must leave EcoQoS untouched (Unknown != Disabled).
-                try
-                {
-                    _restoreService?.TryCaptureBaseline(
-                        key, ProfileService.NormalizeProcessName(processName), profile.ExecutablePath,
-                        _processService, _cpuSetMapProvider());
-                }
-                catch { }
-            }
+            MutationOutcome outcome = ApplyMutations(
+                new MutationRequest(key, processName, profile, mode, priority, allowRealtimePriority, target));
 
-            if (profile.ApplyCoreOptimization)
-            {
-                coreMessage = _processService.ApplyCoreOptimization(
-                    key.ProcessId, profile.AffinityMask, mode, _cpuSetMapProvider(), target);
-                coreApplied = coreMessage.StartsWith("OK", StringComparison.OrdinalIgnoreCase);
-                requiresAdmin = ProcessService.RequiresAdminForMessage(coreMessage);
-                win32Error = ExtractWin32Error(coreMessage);
-            }
-
-            if (profile.ApplyPriority && PriorityService.TryParse(priority, allowRealtimePriority, out ProcessPriorityClass parsedPriority))
-            {
-                priorityApplied = _processService.SetPriority(key.ProcessId, parsedPriority, target);
-                priorityMessage = priorityApplied ? "OK_PRIORITY" : "ERR_PRIORITY";
-                requiresAdmin |= !priorityApplied && IsAccessDeniedPriority(key.ProcessId);
-            }
-
-            if (profile.EcoQos.HasValue)
-            {
-                var eco = _processService.SetEcoQos(key.ProcessId, profile.EcoQos.Value, target);
-                ecoApplied = eco.Success;
-                ecoMessage = eco.Message;
-                requiresAdmin |= !eco.Success && eco.RequiresAdmin;
-                if (!eco.Success && eco.Message.StartsWith("ERR_OPEN_PROCESS_", StringComparison.OrdinalIgnoreCase))
-                    win32Error ??= ExtractWin32Error(eco.Message);
-            }
-
+            bool coreApplied = outcome.CoreApplied;
+            bool priorityApplied = outcome.PriorityApplied;
+            bool ecoApplied = outcome.EcoApplied;
             bool success = coreApplied || priorityApplied || ecoApplied;
             bool allRequested = (!profile.ApplyCoreOptimization || coreApplied)
                 && (!profile.ApplyPriority || priorityApplied)
                 && (!profile.EcoQos.HasValue || ecoApplied);
 
             OperationStatus status = ResolveStatus(
-                success, allRequested, requiresAdmin,
+                success, allRequested, outcome.RequiresAdmin,
                 profile.ApplyCoreOptimization, profile.ApplyPriority,
-                coreMessage, priorityMessage,
-                profile.EcoQos.HasValue, ecoMessage);
+                outcome.CoreMessage, outcome.PriorityMessage,
+                profile.EcoQos.HasValue, outcome.EcoMessage);
 
             if (driftReapply)
             {
@@ -500,7 +411,7 @@ namespace ProcessCoreOptimizer.WPF.Services
 
             if (!success)
             {
-                _logger.Debug($"Optimization failed for PID {key.ProcessId}: core={coreMessage}, priority={priorityMessage}");
+                _logger.Debug($"Optimization failed for PID {key.ProcessId}: core={outcome.CoreMessage}, priority={outcome.PriorityMessage}");
             }
 
             return new OptimizationResult
@@ -510,18 +421,153 @@ namespace ProcessCoreOptimizer.WPF.Services
                 ProcessName = processName,
                 Mode = mode,
                 Priority = priority,
-                Message = $"{coreMessage}; {priorityMessage}; {ecoMessage}",
+                Message = $"{outcome.CoreMessage}; {outcome.PriorityMessage}; {outcome.EcoMessage}",
                 CoreApplied = coreApplied,
                 PriorityApplied = priorityApplied,
                 EcoQosApplied = ecoApplied,
-                RequiresAdmin = requiresAdmin,
-                Win32Error = win32Error,
+                RequiresAdmin = outcome.RequiresAdmin,
+                Win32Error = outcome.Win32Error,
                 Status = status,
                 Retryable = status.IsRetryable(),
                 RequestedCore = profile.ApplyCoreOptimization,
                 RequestedPriority = profile.ApplyPriority,
                 RequestedEcoQos = profile.EcoQos.HasValue
             };
+        }
+
+        private OptimizationResult CreateSkippedResult(
+            SkippedRequest request,
+            string message,
+            OperationStatus status)
+        {
+            return new OptimizationResult
+            {
+                Success = false,
+                ProcessId = request.Key.ProcessId,
+                ProcessName = request.ProcessName,
+                Mode = NormalizeOptimizationMode(request.Profile.OptimizationMode),
+                Priority = PriorityService.Normalize(request.Profile.Priority, request.AllowRealtimePriority),
+                Message = message,
+                Status = status,
+                Retryable = false,
+                RequestedCore = request.Profile.ApplyCoreOptimization,
+                RequestedPriority = request.Profile.ApplyPriority,
+                RequestedEcoQos = request.Profile.EcoQos.HasValue
+            };
+        }
+
+        private MutationOutcome ApplyMutations(MutationRequest request)
+        {
+            CaptureBaselineBeforeMutation(request.Key, request.ProcessName, request.Profile);
+
+            var core = ApplyCoreMutation(request);
+            var priority = ApplyPriorityMutation(request);
+            var eco = ApplyEcoMutation(request);
+            bool requiresAdmin = core.RequiresAdmin
+                || priority.RequiresAdmin
+                || eco.RequiresAdmin;
+            int? win32Error = core.Win32Error ?? eco.Win32Error;
+
+            return new MutationOutcome(
+                core.Applied,
+                priority.Applied,
+                eco.Applied,
+                requiresAdmin,
+                win32Error,
+                core.Message,
+                priority.Message,
+                eco.Message);
+        }
+
+        private (bool Applied, bool RequiresAdmin, int? Win32Error, string Message) ApplyCoreMutation(
+            MutationRequest request)
+        {
+            if (!request.Profile.ApplyCoreOptimization)
+                return (false, false, null, "SKIPPED_CORE");
+
+            string message = _processService.ApplyCoreOptimization(
+                request.Key.ProcessId,
+                request.Profile.AffinityMask,
+                request.Mode,
+                _cpuSetMapProvider(),
+                request.Target);
+            bool applied = message.StartsWith("OK", StringComparison.OrdinalIgnoreCase);
+            return (
+                applied,
+                ProcessService.RequiresAdminForMessage(message),
+                ExtractWin32Error(message),
+                message);
+        }
+
+        private (bool Applied, bool RequiresAdmin, int? Win32Error, string Message) ApplyPriorityMutation(
+            MutationRequest request)
+        {
+            if (!request.Profile.ApplyPriority)
+                return (false, false, null, "SKIPPED_PRIORITY");
+            if (!PriorityService.TryParse(
+                    request.Priority,
+                    request.AllowRealtimePriority,
+                    out ProcessPriorityClass parsedPriority))
+            {
+                return (false, false, null, "ERR_PRIORITY");
+            }
+
+            bool applied = _processService.SetPriority(
+                request.Key.ProcessId,
+                parsedPriority,
+                request.Target);
+            return (
+                applied,
+                !applied && IsAccessDeniedPriority(request.Key.ProcessId),
+                null,
+                applied ? "OK_PRIORITY" : "ERR_PRIORITY");
+        }
+
+        private (bool Applied, bool RequiresAdmin, int? Win32Error, string Message) ApplyEcoMutation(
+            MutationRequest request)
+        {
+            if (!request.Profile.EcoQos.HasValue)
+                return (false, false, null, "SKIPPED_NO_ECOQOS");
+
+            var eco = _processService.SetEcoQos(
+                request.Key.ProcessId,
+                request.Profile.EcoQos.Value,
+                request.Target);
+            int? win32Error = null;
+            if (!eco.Success
+                && eco.Message.StartsWith("ERR_OPEN_PROCESS_", StringComparison.OrdinalIgnoreCase))
+            {
+                win32Error = ExtractWin32Error(eco.Message);
+            }
+
+            return (eco.Success, !eco.Success && eco.RequiresAdmin, win32Error, eco.Message);
+        }
+
+        private void CaptureBaselineBeforeMutation(
+            ProcessInstanceKey key,
+            string processName,
+            ProcessProfile profile)
+        {
+            if (!profile.ApplyCoreOptimization
+                && !profile.ApplyPriority
+                && !profile.EcoQos.HasValue)
+            {
+                return;
+            }
+
+            try
+            {
+                _restoreService?.TryCaptureBaseline(
+                    key,
+                    ProfileService.NormalizeProcessName(processName),
+                    profile.ExecutablePath,
+                    _processService,
+                    _cpuSetMapProvider());
+            }
+            catch
+            {
+                // Baseline capture is fail-safe: mutations remain identity-bound.
+            }
         }
 
         /// <summary>
