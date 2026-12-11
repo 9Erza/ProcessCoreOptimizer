@@ -1314,84 +1314,14 @@ namespace ProcessCoreOptimizer.WPF.ViewModels
 
             try
             {
-                // The very first pass always takes a full UI scan so the list fills
-                // immediately even if the window is not visible yet (data only;
-                // charts still wait for a visible Processes tab).
-                bool fullUiScan = !_firstRefreshDone || IsProcessListUiActive();
-                _refreshTimer.Interval = TimeSpan.FromSeconds(fullUiScan ? AppSettings.ProcessListRefreshSeconds : AppSettings.ProfileWatcherSeconds);
-
-                // The CPU & Topology tab shows live per-core load: keep sampling it
-                // (cheap PDH read, off the UI thread) instead of freezing the tiles.
-                bool coreMapVisible = !fullUiScan && IsCoreMapUiActive();
-                if (!fullUiScan && !coreMapVisible)
-                {
-                    _hardwareService.ReleaseCpuLoadCounters();
-                }
-                else if (coreMapVisible)
-                {
-                    _ = UpdateCoreLoadsAsync();
-                }
-
-                // Snapshot the profile list: the UI thread may add/remove profiles concurrently.
-                List<ProcessProfile> profilesSnapshot = _profiles.ToList();
-
+                bool fullUiScan = ConfigureRefreshCadence();
                 if (!fullUiScan)
                 {
-                    // Background watcher: single authoritative pipeline with reentrancy,
-                    // cancellation and shutdown guards (no UI touches inside).
-                    // Safe mode: observe only, never mutate.
-                    // Global pause: same — observation continues, mutations stop.
-                    if (IsSafeMode)
-                    {
-                        LogSafeModeSkipOnce();
-                        return;
-                    }
-
-                    if (AppSettings.AutomationPaused)
-                    {
-                        LogPausedSkipOnce();
-                        return;
-                    }
-
-                    OptimizationBatchResult? batch = await _profileWatcher
-                        .RunOnceAsync("background profile watcher", force: false)
-                        .ConfigureAwait(true);
-                    if (batch != null)
-                    {
-                        CleanupOptimizationDiagnosticLogCache();
-                        LogOptimizationBatch(batch, "background profile watcher");
-                    }
-
+                    await RefreshBackgroundWatcherAsync();
                     return;
                 }
 
-                Services.StartupProfiler.Mark("scan bg start");
-                ProcessScanResult scan = await _processScannerService.ScanUserProcessesAsync();
-                Services.StartupProfiler.Mark($"scan bg end groups={scan.Groups.Count}");
-                _optimizationService.CleanupStaleCache(scan.ActiveInstances);
-                CleanupOptimizationDiagnosticLogCache();
-                bool paused = AppSettings.AutomationPaused;
-                OptimizationBatchResult uiBatch = (IsSafeMode || paused)
-                    ? new OptimizationBatchResult()
-                    : _optimizationService.ApplyProfilesForSnapshots(profilesSnapshot, scan.Groups, AppSettings.AllowRealtimePriority, force: false);
-                if (IsSafeMode) LogSafeModeSkipOnce();
-                if (paused) LogPausedSkipOnce();
-                _operationHistory.RecordBatch(uiBatch, "process list refresh");
-                LogOptimizationBatch(uiBatch, "process list refresh");
-                if (!paused) EvaluateAndApplyRules(scan.Groups, "process list refresh");
-                Services.StartupProfiler.Mark("engine+rules done");
-
-                _ = UpdateCoreLoadsAsync();
-                Services.StartupProfiler.Mark("core loads dispatched");
-                AddMissingProcessRows(scan.Groups);
-                Services.StartupProfiler.Mark("add-missing rows done");
-                UpdateProcessRows(scan.Groups);
-                Services.StartupProfiler.Mark($"update rows done procs={Processes.Count}");
-                _lastUiScan = scan;
-                if (IsProcessListLoading) IsProcessListLoading = false;
-                if (IsInstanceView) RebuildInstanceRows();
-                if (IsProcessListUiActive())
-                    UpdateInsights(SelectedInstanceRow?.ProcessId ?? SelectedProcessDetails?.RepresentativePid);
+                await RefreshFullUiAsync(_profiles.ToList());
             }
             catch (Exception ex)
             {
@@ -1402,6 +1332,104 @@ namespace ProcessCoreOptimizer.WPF.ViewModels
                 _isRefreshing = false;
                 _firstRefreshDone = true;
             }
+        }
+
+        private bool ConfigureRefreshCadence()
+        {
+            // The very first pass always takes a full UI scan so the list fills
+            // immediately even if the window is not visible (data only).
+            bool fullUiScan = !_firstRefreshDone || IsProcessListUiActive();
+            _refreshTimer.Interval = TimeSpan.FromSeconds(
+                fullUiScan
+                    ? AppSettings.ProcessListRefreshSeconds
+                    : AppSettings.ProfileWatcherSeconds);
+
+            bool coreMapVisible = !fullUiScan && IsCoreMapUiActive();
+            if (!fullUiScan && !coreMapVisible)
+            {
+                _hardwareService.ReleaseCpuLoadCounters();
+            }
+            else if (coreMapVisible)
+            {
+                _ = UpdateCoreLoadsAsync();
+            }
+
+            return fullUiScan;
+        }
+
+        private async Task RefreshBackgroundWatcherAsync()
+        {
+            // Safe mode and global pause observe only; mutations remain blocked.
+            if (IsSafeMode)
+            {
+                LogSafeModeSkipOnce();
+                return;
+            }
+
+            if (AppSettings.AutomationPaused)
+            {
+                LogPausedSkipOnce();
+                return;
+            }
+
+            OptimizationBatchResult? batch = await _profileWatcher
+                .RunOnceAsync("background profile watcher", force: false)
+                .ConfigureAwait(true);
+            if (batch == null) return;
+
+            CleanupOptimizationDiagnosticLogCache();
+            LogOptimizationBatch(batch, "background profile watcher");
+        }
+
+        private async Task RefreshFullUiAsync(List<ProcessProfile> profilesSnapshot)
+        {
+            Services.StartupProfiler.Mark("scan bg start");
+            ProcessScanResult scan = await _processScannerService.ScanUserProcessesAsync();
+            Services.StartupProfiler.Mark($"scan bg end groups={scan.Groups.Count}");
+
+            _optimizationService.CleanupStaleCache(scan.ActiveInstances);
+            CleanupOptimizationDiagnosticLogCache();
+            OptimizationBatchResult uiBatch = ApplyFullUiBatch(profilesSnapshot, scan);
+            _operationHistory.RecordBatch(uiBatch, "process list refresh");
+            LogOptimizationBatch(uiBatch, "process list refresh");
+            if (!AppSettings.AutomationPaused)
+                EvaluateAndApplyRules(scan.Groups, "process list refresh");
+            Services.StartupProfiler.Mark("engine+rules done");
+
+            _ = UpdateCoreLoadsAsync();
+            Services.StartupProfiler.Mark("core loads dispatched");
+            AddMissingProcessRows(scan.Groups);
+            Services.StartupProfiler.Mark("add-missing rows done");
+            UpdateProcessRows(scan.Groups);
+            Services.StartupProfiler.Mark($"update rows done procs={Processes.Count}");
+
+            _lastUiScan = scan;
+            if (IsProcessListLoading) IsProcessListLoading = false;
+            if (IsInstanceView) RebuildInstanceRows();
+            if (IsProcessListUiActive())
+            {
+                UpdateInsights(
+                    SelectedInstanceRow?.ProcessId
+                    ?? SelectedProcessDetails?.RepresentativePid);
+            }
+        }
+
+        private OptimizationBatchResult ApplyFullUiBatch(
+            List<ProcessProfile> profilesSnapshot,
+            ProcessScanResult scan)
+        {
+            bool paused = AppSettings.AutomationPaused;
+            if (IsSafeMode) LogSafeModeSkipOnce();
+            if (paused) LogPausedSkipOnce();
+
+            if (IsSafeMode || paused)
+                return new OptimizationBatchResult();
+
+            return _optimizationService.ApplyProfilesForSnapshots(
+                profilesSnapshot,
+                scan.Groups,
+                AppSettings.AllowRealtimePriority,
+                force: false);
         }
 
         private async Task UpdateCoreLoadsAsync()
